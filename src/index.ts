@@ -42,9 +42,14 @@ type RouteResult =
 
 export default {
   async fetch(request: Request, env: Env): Promise<Response> {
-    const id = env.REALM.idFromName("single");
-    const stub = env.REALM.get(id);
-    return stub.fetch(request);
+    try {
+      const id = env.REALM.idFromName("single");
+      const stub = env.REALM.get(id);
+      return await stub.fetch(request);
+    } catch (error) {
+      console.error("worker fetch failed error=%s", error instanceof Error ? error.stack ?? error.message : String(error));
+      return errorResponse(500, "internal_error", "internal server error");
+    }
   },
 };
 
@@ -56,6 +61,15 @@ export class SingleRealm extends DurableObject<Env> {
   private pending = new Map<string, PendingAttempt>();
 
   async fetch(request: Request): Promise<Response> {
+    try {
+      return await this.handleFetch(request);
+    } catch (error) {
+      console.error("realm fetch failed error=%s", error instanceof Error ? error.stack ?? error.message : String(error));
+      return errorResponse(500, "internal_error", "internal server error");
+    }
+  }
+
+  private async handleFetch(request: Request): Promise<Response> {
     if (!this.env.REALM_ID) {
       return errorResponse(500, "internal_error", "REALM_ID is not configured");
     }
@@ -211,6 +225,12 @@ export class SingleRealm extends DurableObject<Env> {
 
     const stream = new TransformStream<Uint8Array, Uint8Array>();
     const writer = stream.writable.getWriter();
+    writer.closed.catch(() => {
+      if (this.eventWriter === writer) {
+        this.eventWriter = null;
+        this.clearEventKeepalive();
+      }
+    });
     this.closeEventWriter();
     this.eventWriter = writer;
     this.eventKeepalive = setInterval(() => {
