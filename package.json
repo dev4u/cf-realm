@@ -24,9 +24,9 @@
     }
   },
   "devDependencies": {
-    "@cloudflare/workers-types": "^4.20260530.0",
-    "typescript": "^5.9.3",
-    "vitest": "^4.1.7",
-    "wrangler": "^4.18.0"
+    "@cloudflare/workers-types": "^5.20261229.1",
+    "typescript": "^7.1.2",
+    "vitest": "^5.1.2",
+    "wrangler": "^4.177.0"
   }
 }
