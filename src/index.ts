@@ -82,7 +82,7 @@ export class SingleRealm extends DurableObject<Env> {
     }
     const route = parseRoute(new URL(request.url).pathname, request.method);
     if (!route) {
-      return errorResponse(404, "not_found", "unknown path");
+      return errorResponse(403, "not_found", "unknown path");
     }
     if (route.kind === "badRequest") {
       return errorResponse(400, "bad_request", route.message);
@@ -97,7 +97,7 @@ export class SingleRealm extends DurableObject<Env> {
         route.realmId.length,
         this.env.REALM_ID.length,
       );
-      return errorResponse(404, "realm_not_found", "realm not found");
+      return errorResponse(403, "realm_not_found", "realm not found");
     }
     if (!this.env.REALM_TOKEN) {
       return errorResponse(500, "internal_error", "REALM_TOKEN is not configured");
@@ -304,7 +304,7 @@ export class SingleRealm extends DurableObject<Env> {
     const session = await this.getSession();
     if (!session || session.realmId !== realmId) {
       this.debug("connect rejected realm=%s session_present=%s", realmId, session ? "true" : "false");
-      return errorResponse(404, "realm_not_found", "realm not registered");
+      return errorResponse(403, "realm_not_found", "realm not registered");
     }
     this.debug("connect requested realm=%s clientAddresses=%d", realmId, body.addresses.length);
     const nonce = body.nonce;
@@ -333,7 +333,7 @@ export class SingleRealm extends DurableObject<Env> {
     if (request.signal.aborted) {
       onAbort();
       request.signal.removeEventListener("abort", onAbort);
-      return errorResponse(404, "realm_not_found", "realm not registered");
+      return errorResponse(403, "realm_not_found", "realm not registered");
     }
 
     const sent = this.sendEvent("punch", {
@@ -360,7 +360,7 @@ export class SingleRealm extends DurableObject<Env> {
     }
     if (addresses === null) {
       this.debug("connect canceled realm=%s", realmId);
-      return errorResponse(404, "realm_not_found", "realm not registered");
+      return errorResponse(403, "realm_not_found", "realm not registered");
     }
     this.debug("connect returning realm=%s freshAddresses=%d", realmId, addresses.length);
     return jsonResponse(200, {
@@ -400,7 +400,7 @@ export class SingleRealm extends DurableObject<Env> {
     const pending = this.pending.get(nonce);
     if (!pending) {
       this.debug("connect-response no pending realm=%s", realmId);
-      return errorResponse(404, "attempt_not_found", "no pending attempt for nonce");
+      return errorResponse(403, "attempt_not_found", "no pending attempt for nonce");
     }
     clearTimeout(pending.timer);
     this.pending.delete(nonce);

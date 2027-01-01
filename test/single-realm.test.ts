@@ -163,7 +163,7 @@ describe("SingleRealm protocol", () => {
     }));
     const body = await json<{ error: string }>(response);
 
-    expect(response.status).toBe(404);
+    expect(response.status).toBe(403);
     expect(body.error).toBe("attempt_not_found");
   });
 
@@ -217,7 +217,7 @@ describe("SingleRealm protocol", () => {
     const response = await connect;
     const body = await json<{ error: string; message: string }>(response);
 
-    expect(response.status).toBe(404);
+    expect(response.status).toBe(403);
     expect(body).toEqual({ error: "realm_not_found", message: "realm not registered" });
   });
 
@@ -395,7 +395,7 @@ describe("SingleRealm protocol", () => {
     const mismatched = await patterned.fetch(request("POST", "/v1/other", REALM_TOKEN, {
       addresses: ["203.0.113.10:4433"],
     }));
-    expect(mismatched.status).toBe(404);
+    expect(mismatched.status).toBe(403);
 
     const invalid = createRealm(new MemoryStorage(), { REALM_NAME_PATTERN: "[" });
     const invalidResponse = await invalid.fetch(request("POST", `/v1/${REALM_ID}`, REALM_TOKEN, {
@@ -459,7 +459,7 @@ describe("SingleRealm protocol", () => {
     abortController.abort();
 
     const abortedResponse = await abortedConnect;
-    expect(abortedResponse.status).toBe(404);
+    expect(abortedResponse.status).toBe(403);
     expect(pendingMap.size).toBe(0);
 
     const retryConnect = realm.fetch(request("POST", `/v1/${REALM_ID}/connect`, REALM_TOKEN, {
@@ -504,7 +504,7 @@ describe("SingleRealm protocol", () => {
 
     const response = await realm.fetch(abortedRequest);
 
-    expect(response.status).toBe(404);
+    expect(response.status).toBe(403);
     expect(eventQueue).toEqual([]);
   });
 });
