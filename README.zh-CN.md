@@ -14,7 +14,7 @@ Cloudflare 单个账户 Durable Objects 的免费配额只够支撑一个 Worker
 
 点击下面的按钮即可通过 Cloudflare 部署：
 
-[![Deploy to Cloudflare](https://deploy.workers.cloudflare.com/button)](https://deploy.workers.cloudflare.com/?url=https://github.com/outlook84/cf-hysteria-realm)
+[![Deploy to Cloudflare](https://deploy.workers.cloudflare.com/button)](https://deploy.workers.cloudflare.com/?url=https://github.com/dev4u/cf-realm)
 
 点击后，Cloudflare 会克隆仓库、创建 Worker、要求填写必要的 secret，并部署到 `workers.dev`。
 

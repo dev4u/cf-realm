@@ -232,4 +232,125 @@ describe("SingleRealm protocol", () => {
 
     expect(response.status).toBe(200);
   });
+
+  it("rejects non-object JSON bodies with 400", async () => {
+    const realm = createRealm();
+    await register(realm);
+
+    for (const raw of ["null", "123", "[]", "\"text\""]) {
+      const response = await realm.fetch(new Request(`https://realm.test/v1/${REALM_ID}`, {
+        method: "POST",
+        headers: {
+          ...auth(REALM_TOKEN),
+          "Content-Type": "application/json",
+        },
+        body: raw,
+      }));
+      const body = await json<{ error: string; message: string }>(response);
+
+      expect(response.status).toBe(400);
+      expect(body).toEqual({ error: "bad_request", message: "request body must be a json object" });
+    }
+  });
+
+  it("does not let a stale heartbeat overwrite a newly registered session", async () => {
+    const realm = createRealm();
+    const oldSession = await register(realm, ["203.0.113.10:4433"]);
+
+    const heartbeatRequest = request("POST", `/v1/${REALM_ID}/heartbeat`, oldSession, {
+      addresses: ["203.0.113.12:4433"],
+    });
+    let releaseBody!: () => void;
+    const bodyGate = new Promise<void>((resolve) => {
+      releaseBody = resolve;
+    });
+    let markBodyReadStarted!: () => void;
+    const bodyReadStarted = new Promise<void>((resolve) => {
+      markBodyReadStarted = resolve;
+    });
+    const originalArrayBuffer = heartbeatRequest.arrayBuffer.bind(heartbeatRequest);
+    heartbeatRequest.arrayBuffer = async () => {
+      markBodyReadStarted();
+      await bodyGate;
+      return originalArrayBuffer();
+    };
+
+    const heartbeatPromise = realm.fetch(heartbeatRequest);
+    await bodyReadStarted;
+
+    const newSession = await register(realm, ["203.0.113.11:4433"]);
+    expect(newSession).not.toBe(oldSession);
+    releaseBody();
+
+    const heartbeat = await heartbeatPromise;
+    expect(heartbeat.status).toBe(401);
+
+    const newHeartbeat = await realm.fetch(request("POST", `/v1/${REALM_ID}/heartbeat`, newSession));
+    expect(newHeartbeat.status).toBe(200);
+  });
+
+  it("keeps the new event stream keepalive after an old stream aborts", async () => {
+    vi.useFakeTimers();
+    try {
+      const realm = createRealm();
+      const sessionId = await register(realm);
+      const firstAbort = new AbortController();
+      const first = await realm.fetch(new Request(`https://realm.test/v1/${REALM_ID}/events`, {
+        headers: auth(sessionId),
+        signal: firstAbort.signal,
+      }));
+      expect(first.status).toBe(200);
+
+      const secondAbort = new AbortController();
+      const second = await realm.fetch(new Request(`https://realm.test/v1/${REALM_ID}/events`, {
+        headers: auth(sessionId),
+        signal: secondAbort.signal,
+      }));
+      expect(second.status).toBe(200);
+
+      const reader = second.body!.getReader();
+      const decoder = new TextDecoder();
+      const connected = await reader.read();
+      expect(decoder.decode(connected.value)).toContain("connected");
+
+      firstAbort.abort();
+      const keepaliveRead = reader.read();
+      await vi.advanceTimersByTimeAsync(15_000);
+      let resolved = false;
+      keepaliveRead.then(() => {
+        resolved = true;
+      });
+      await Promise.resolve();
+
+      expect(resolved).toBe(true);
+      const keepalive = await keepaliveRead;
+      expect(decoder.decode(keepalive.value)).toContain("keepalive");
+
+      secondAbort.abort();
+      await reader.cancel();
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("clears the keepalive timer when writing to the event stream fails", async () => {
+    vi.useFakeTimers();
+    try {
+      const realm = createRealm();
+      const sessionId = await register(realm);
+      const events = await realm.fetch(request("GET", `/v1/${REALM_ID}/events`, sessionId));
+      const reader = events.body!.getReader();
+      await reader.cancel();
+
+      await vi.advanceTimersByTimeAsync(15_000);
+      await Promise.resolve();
+      await Promise.resolve();
+
+      const internals = realm as unknown as { eventWriter: unknown; eventKeepalive: unknown };
+      expect(internals.eventWriter).toBeNull();
+      expect(internals.eventKeepalive).toBeNull();
+    } finally {
+      vi.useRealTimers();
+    }
+  });
 });

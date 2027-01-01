@@ -107,7 +107,7 @@ export class SingleRealm extends DurableObject<Env> {
     }
     if (Date.now() > session.expiresAt) {
       await this.clearSession();
-      this.debug("session expired realm=%s session=%s", session.realmId, session.id);
+      this.debug("session expired realm=%s", session.realmId);
     }
   }
 
@@ -133,7 +133,7 @@ export class SingleRealm extends DurableObject<Env> {
 
     const existing = await this.getSession();
     if (existing) {
-      this.debug("register replacing existing realm=%s session=%s", realmId, existing.id);
+      this.debug("register replacing existing realm=%s", realmId);
       await this.clearSession();
     }
 
@@ -145,7 +145,7 @@ export class SingleRealm extends DurableObject<Env> {
     };
     await this.storeSession(session);
     this.eventQueue = [];
-    this.debug("registered realm=%s session=%s addresses=%d", realmId, session.id, session.addresses.length);
+    this.debug("registered realm=%s addresses=%d", realmId, session.addresses.length);
     return jsonResponse(200, { session_id: session.id, ttl: SESSION_TTL_MS / 1000 });
   }
 
@@ -155,7 +155,7 @@ export class SingleRealm extends DurableObject<Env> {
       return session;
     }
     await this.clearSession();
-    this.debug("deregistered realm=%s session=%s", realmId, session.id);
+    this.debug("deregistered realm=%s", realmId);
     return new Response(null, { status: 204 });
   }
 
@@ -169,7 +169,7 @@ export class SingleRealm extends DurableObject<Env> {
     if (body instanceof Response) {
       return body;
     }
-    let addresses = session.addresses;
+    let addresses: string[] | undefined;
     if (body.addresses !== undefined) {
       if (!Array.isArray(body.addresses) || !body.addresses.every((value) => typeof value === "string")) {
         return errorResponse(400, "bad_request", "at least one address required");
@@ -181,13 +181,18 @@ export class SingleRealm extends DurableObject<Env> {
       addresses = [...body.addresses];
     }
 
+    const current = await this.getSession();
+    if (!current || current.id !== session.id) {
+      return errorResponse(401, "invalid_token", "invalid session token");
+    }
+
     const updated: StoredSession = {
-      ...session,
-      addresses,
+      ...current,
+      addresses: addresses ?? current.addresses,
       expiresAt: Date.now() + SESSION_TTL_MS,
     };
     await this.storeSession(updated);
-    this.debug("heartbeat realm=%s session=%s addressesUpdated=%s", realmId, session.id, body.addresses !== undefined ? "true" : "false");
+    this.debug("heartbeat realm=%s addressesUpdated=%s", realmId, addresses !== undefined ? "true" : "false");
     this.sendEvent("heartbeat_ack", { ttl: SESSION_TTL_MS / 1000 });
     return jsonResponse(200, { ttl: SESSION_TTL_MS / 1000 });
   }
@@ -207,25 +212,25 @@ export class SingleRealm extends DurableObject<Env> {
         return;
       }
       writer.write(encode(": keepalive\n\n")).catch((error) => {
-        this.debug("events keepalive failed realm=%s session=%s error=%s", realmId, session.id, String(error));
+        this.debug("events keepalive failed realm=%s error=%s", realmId, String(error));
         if (this.eventWriter === writer) {
           this.eventWriter = null;
+          this.clearEventKeepalive();
         }
-        this.clearEventKeepalive();
       });
     }, SSE_KEEPALIVE_MS);
 
     request.signal.addEventListener("abort", () => {
-      this.debug("events aborted realm=%s session=%s", realmId, session.id);
+      this.debug("events aborted realm=%s", realmId);
       if (this.eventWriter === writer) {
         this.eventWriter = null;
+        this.clearEventKeepalive();
       }
-      this.clearEventKeepalive();
       writer.close().catch(() => undefined);
     });
 
-    this.debug("events connected realm=%s session=%s", realmId, session.id);
-    this.flushEventWriter(writer, realmId, session.id);
+    this.debug("events connected realm=%s", realmId);
+    this.flushEventWriter(writer, realmId);
     return new Response(stream.readable, {
       status: 200,
       headers: {
@@ -272,7 +277,7 @@ export class SingleRealm extends DurableObject<Env> {
       this.debug("connect rejected realm=%s session_present=%s", realmId, session ? "true" : "false");
       return errorResponse(404, "realm_not_found", "realm not registered");
     }
-    this.debug("connect requested realm=%s session=%s clientAddresses=%d", realmId, session.id, body.addresses.length);
+    this.debug("connect requested realm=%s clientAddresses=%d", realmId, body.addresses.length);
     if (this.pending.size >= MAX_PENDING_ATTEMPTS || this.pending.has(body.nonce)) {
       return errorResponse(503, "rate_limited", "too many in-flight connect attempts");
     }
@@ -280,7 +285,7 @@ export class SingleRealm extends DurableObject<Env> {
     const freshAddresses = new Promise<string[] | null>((resolve) => {
       const timer = setTimeout(() => {
         this.pending.delete(body.nonce as string);
-        this.debug("connect response timed out realm=%s session=%s", realmId, session.id);
+        this.debug("connect response timed out realm=%s", realmId);
         resolve([]);
       }, CONNECT_RESPONSE_TIMEOUT_MS);
       this.pending.set(body.nonce as string, { resolve, timer });
@@ -299,14 +304,14 @@ export class SingleRealm extends DurableObject<Env> {
       }
       return errorResponse(503, "rate_limited", "server event buffer full");
     }
-    this.debug("connect punch queued realm=%s session=%s serverAddresses=%d", realmId, session.id, session.addresses.length);
+    this.debug("connect punch queued realm=%s serverAddresses=%d", realmId, session.addresses.length);
 
     const addresses = await freshAddresses;
     if (addresses === null) {
-      this.debug("connect canceled realm=%s session=%s", realmId, session.id);
+      this.debug("connect canceled realm=%s", realmId);
       return errorResponse(404, "realm_not_found", "realm not registered");
     }
-    this.debug("connect returning realm=%s session=%s freshAddresses=%d", realmId, session.id, addresses.length);
+    this.debug("connect returning realm=%s freshAddresses=%d", realmId, addresses.length);
     return jsonResponse(200, {
       addresses: addresses.length > 0 ? addresses : session.addresses,
       nonce: body.nonce,
@@ -336,15 +341,20 @@ export class SingleRealm extends DurableObject<Env> {
       return errorResponse(400, "bad_request", addressError);
     }
 
+    const current = await this.getSession();
+    if (!current || current.id !== session.id) {
+      return errorResponse(401, "invalid_token", "invalid session token");
+    }
+
     const pending = this.pending.get(nonce);
     if (!pending) {
-      this.debug("connect-response no pending realm=%s session=%s", realmId, session.id);
+      this.debug("connect-response no pending realm=%s", realmId);
       return errorResponse(404, "attempt_not_found", "no pending attempt for nonce");
     }
     clearTimeout(pending.timer);
     this.pending.delete(nonce);
     pending.resolve([...body.addresses]);
-    this.debug("connect-response delivered realm=%s session=%s addresses=%d", realmId, session.id, body.addresses.length);
+    this.debug("connect-response delivered realm=%s addresses=%d", realmId, body.addresses.length);
     return new Response(null, { status: 204 });
   }
 
@@ -393,7 +403,6 @@ export class SingleRealm extends DurableObject<Env> {
   private async flushEventWriter(
     writer: WritableStreamDefaultWriter<Uint8Array>,
     realmId: string,
-    sessionId: string,
   ): Promise<void> {
     try {
       await writer.write(encode(": connected\n\n"));
@@ -404,11 +413,11 @@ export class SingleRealm extends DurableObject<Env> {
         }
       }
     } catch (error) {
-      this.debug("events flush failed realm=%s session=%s error=%s", realmId, sessionId, String(error));
+      this.debug("events flush failed realm=%s error=%s", realmId, String(error));
       if (this.eventWriter === writer) {
         this.eventWriter = null;
+        this.clearEventKeepalive();
       }
-      this.clearEventKeepalive();
     }
   }
 
@@ -427,6 +436,7 @@ export class SingleRealm extends DurableObject<Env> {
         this.debug("event write failed kind=%s error=%s", kind, String(error));
         if (this.eventWriter === writer) {
           this.eventWriter = null;
+          this.clearEventKeepalive();
         }
       });
       return true;
@@ -497,7 +507,11 @@ async function readJson<T>(request: Request, allowEmpty = false): Promise<T | Re
     return {} as T;
   }
   try {
-    return JSON.parse(new TextDecoder().decode(bytes)) as T;
+    const parsed: unknown = JSON.parse(new TextDecoder().decode(bytes));
+    if (typeof parsed !== "object" || parsed === null || Array.isArray(parsed)) {
+      return errorResponse(400, "bad_request", "request body must be a json object");
+    }
+    return parsed as T;
   } catch {
     return errorResponse(400, "bad_request", "invalid json");
   }
