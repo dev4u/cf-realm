@@ -154,6 +154,8 @@ pnpm run deploy
 
 `pnpm run deploy` runs `scripts/deploy.mjs`, which checks the existing deployment for `REALM_ID` and `REALM_TOKEN` plain-text bindings, generates any missing values, runs `wrangler deploy` with the generated variables, and prints the generated values once. Subsequent deployments reuse existing values and keep dashboard edits. Set optional `DEBUG` in the Cloudflare dashboard (or `.dev.vars` for local development).
 
+For an existing Cloudflare Workers Builds project, set **Settings → Build → Deploy command** once to `pnpm run deploy` (or `npm run deploy`); leave Build command blank and the root directory as `/`. Workers Builds stores this command in the project's build configuration rather than in `wrangler.jsonc` or `package.json`, so an already connected project will keep its previous `npx wrangler deploy` until you change it in the dashboard or via the Builds API. New Deploy to Cloudflare deployments pre-populate the deploy command from `package.json`'s `deploy` script.
+
 ## Test
 
 ```bash

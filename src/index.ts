@@ -85,6 +85,9 @@ export default {
         console.log("Durable Object reset because its code was updated");
         return new Response("realm temporarily unavailable", { status: 503 });
       }
+      if (isClientDisconnectError(error)) {
+        return errorResponse(499, "client_closed_request", "client disconnected");
+      }
       console.error("worker fetch failed error=%s", error instanceof Error ? error.stack ?? error.message : String(error));
       return errorResponse(500, "internal_error", "internal server error");
     }
@@ -94,6 +97,11 @@ export default {
 function isDurableObjectResetError(error: unknown): boolean {
   const message = error instanceof Error ? error.message : String(error);
   return /Durable Object reset because its code was updated/i.test(message);
+}
+
+function isClientDisconnectError(error: unknown): boolean {
+  const message = error instanceof Error ? error.message : String(error);
+  return /client disconnect|client has disconnected|request stream.*cancel/i.test(message);
 }
 
 export class SingleRealm extends DurableObject<Env> {
@@ -107,6 +115,9 @@ export class SingleRealm extends DurableObject<Env> {
     try {
       return await this.handleFetch(request);
     } catch (error) {
+      if (isClientDisconnectError(error)) {
+        return errorResponse(499, "client_closed_request", "client disconnected");
+      }
       console.error("realm fetch failed error=%s", error instanceof Error ? error.stack ?? error.message : String(error));
       return errorResponse(500, "internal_error", "internal server error");
     }
