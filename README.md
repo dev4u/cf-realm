@@ -16,7 +16,7 @@ Click the button below to deploy this Worker with Cloudflare:
 
 [![Deploy to Cloudflare](https://deploy.workers.cloudflare.com/button)](https://deploy.workers.cloudflare.com/?url=https://github.com/dev4u/cf-realm)
 
-The deploy page will clone the repository, create the Worker, ask for required secrets, and deploy to `workers.dev`.
+The deploy page will clone the repository, create the Worker, ask for the required bindings/secrets, and deploy to `workers.dev`.
 
 ## Configuration
 
@@ -25,6 +25,10 @@ The deploy page will clone the repository, create the Worker, ask for required s
 | `REALM_ID` | Variable | Yes | The only realm ID accepted by this Worker. |
 | `REALM_TOKEN` | Secret | Yes | Shared token used by your Hysteria realm server and clients. |
 | `DEBUG` | Variable | No | Keep `false` for normal use. Set `true` only while troubleshooting. |
+
+`wrangler.jsonc` intentionally does not declare these values, so deployments keep the settings configured in the Cloudflare dashboard. Deploy with `pnpm run deploy` (or `npm run deploy`): on the first deploy, `scripts/deploy.mjs` generates random `REALM_ID` and `REALM_TOKEN` values if they are missing, stores both as plain-text variables, and prints the generated values once in the deploy output. Afterwards, view or edit them under Worker Settings → Variables and Secrets. For local development use `.dev.vars`; add optional `DEBUG=true` there or in the dashboard when troubleshooting.
+
+When using Cloudflare Workers Builds, set the Deploy command to `pnpm run deploy` (or `npm run deploy`) so the bootstrap script runs. If `REALM_TOKEN` already exists as a Secret, delete it in the dashboard and redeploy if you want it stored as a plain-text variable. The Worker returns `500 internal_error` with a clear message when `REALM_ID` or `REALM_TOKEN` is missing.
 
 ## Notes
 

@@ -16,7 +16,7 @@ Cloudflare 单个账户 Durable Objects 的免费配额只够支撑一个 Worker
 
 [![Deploy to Cloudflare](https://deploy.workers.cloudflare.com/button)](https://deploy.workers.cloudflare.com/?url=https://github.com/dev4u/cf-realm)
 
-点击后，Cloudflare 会克隆仓库、创建 Worker、要求填写必要的 secret，并部署到 `workers.dev`。
+点击后，Cloudflare 会克隆仓库、创建 Worker、要求填写必要的变量和 secret，并部署到 `workers.dev`。
 
 ## 配置
 
@@ -25,6 +25,10 @@ Cloudflare 单个账户 Durable Objects 的免费配额只够支撑一个 Worker
 | `REALM_ID` | Variable | 是 | 这个 Worker 接受的唯一 realm ID。 |
 | `REALM_TOKEN` | Secret | 是 | Hysteria realm server 和 client 共用的 token。 |
 | `DEBUG` | Variable | 否 | 正常使用保持 `false`，排查问题时再改成 `true`。 |
+
+`wrangler.jsonc` 故意不声明这些值，这样每次部署都不会覆盖控制台里已设置的配置。使用 `pnpm run deploy`（或 `npm run deploy`）部署：首次部署时，`scripts/deploy.mjs` 会在 `REALM_ID` 或 `REALM_TOKEN` 缺失时生成随机值，以普通文本变量保存这两个值，并在部署输出里打印一次生成结果。之后可在 Worker Settings → Variables and Secrets 查看或修改。本地开发使用 `.dev.vars`；排查问题时可加 `DEBUG=true`。
+
+使用 Cloudflare Workers Builds 时，把 Deploy command 设为 `pnpm run deploy`（或 `npm run deploy`），这样才会执行生成脚本。如果 `REALM_TOKEN` 目前是 Secret，需要先在控制台删除它再重新部署，才能改为普通文本变量。缺少 `REALM_ID` 或 `REALM_TOKEN` 时，Worker 会返回带有明确提示的 `500 internal_error`。
 
 ## 注意
 

@@ -6,10 +6,6 @@
   "workers_dev": true,
   "preview_urls": true,
   "keep_vars": true,
-  "vars": {
-    "REALM_ID": "",
-    "DEBUG": "false"
-  },
   "secrets": {
     "required": ["REALM_TOKEN"]
   },

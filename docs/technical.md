@@ -106,16 +106,16 @@ If no connect response arrives within 10 seconds, the connect request falls back
 
 ## Configuration
 
-Set these values in Cloudflare Worker settings or with Wrangler:
+Set these values in Cloudflare Worker settings (Worker Settings → Variables and Secrets) or with Wrangler. `wrangler.jsonc` intentionally does not declare them, so deployments preserve dashboard settings via `keep_vars: true`. The deploy script `scripts/deploy.mjs` generates missing `REALM_ID` and `REALM_TOKEN` values on the first deploy, stores both as plain-text variables, and prints them once in the deploy output:
 
 | Name | Required | Description |
 | --- | --- | --- |
-| `REALM_ID` | Yes | The only realm ID this deployment accepts. |
-| `REALM_TOKEN` | Yes | Shared bearer token used for registration and client connect requests. Store it as a Cloudflare dashboard secret or with `wrangler secret put REALM_TOKEN`. |
+| `REALM_ID` | Yes | The only realm ID this deployment accepts. Generated randomly on first deploy if missing. |
+| `REALM_TOKEN` | Yes | Shared bearer token used for registration and client connect requests. Generated randomly on first deploy if missing and stored as a plain-text variable. |
 | `REALM_NAME_PATTERN` | No | JavaScript regular expression that the realm ID in the path must match. Defaults to `^[A-Za-z0-9][A-Za-z0-9_-]{0,63}$`. An invalid regex is a deployment error and makes requests return `500 internal_error`. |
 | `DEBUG` | No | Set to `true` for debug logs. Defaults to `false`. |
 
-If `REALM_ID` is empty, every request returns `500 internal_error`; if `REALM_TOKEN` is empty, requests targeting the configured realm return `500 internal_error`. Set both before deploying.
+If `REALM_ID` is empty, every request returns `500 internal_error`; if `REALM_TOKEN` is empty, requests targeting the configured realm return `500 internal_error`. Use `pnpm run deploy` (or `npm run deploy`) instead of bare `wrangler deploy` so the bootstrap script runs. If `REALM_TOKEN` already exists as a Secret, delete it in the dashboard and redeploy to convert it to a plain-text variable.
 
 Address values must be IP address and port strings. IPv4 uses `host:port`; IPv6 uses `[host]:port`. Domain names are not accepted.
 
@@ -151,6 +151,8 @@ pnpm run deploy
   }
 }
 ```
+
+`pnpm run deploy` runs `scripts/deploy.mjs`, which checks the existing deployment for `REALM_ID` and `REALM_TOKEN` plain-text bindings, generates any missing values, runs `wrangler deploy` with the generated variables, and prints the generated values once. Subsequent deployments reuse existing values and keep dashboard edits. Set optional `DEBUG` in the Cloudflare dashboard (or `.dev.vars` for local development).
 
 ## Test
 

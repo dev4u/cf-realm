@@ -1,1 +1,3 @@
 REALM_TOKEN=replace-with-a-long-random-token
+REALM_ID=example
+DEBUG=true
