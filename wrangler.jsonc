@@ -24,13 +24,15 @@
     }
   ],
   "observability": {
-    "enabled": true,
     "logs": {
       "enabled": true,
       "invocation_logs": false
     },
-    "issue_detection": {
+    "issues": {
       "enabled": true
     }
+  },
+  "placement": {
+    "region": "gcp:asia-southeast2"
   }
 }
