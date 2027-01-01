@@ -48,13 +48,53 @@ export default {
       const response = await stub.fetch(request);
       const pathname = new URL(request.url).pathname.replace(/^\/v1\/[^/]+/, "/v1/****");
       console.log(`${request.method} ${pathname} ${response.status}`);
-      return response;
+      if (!response.body || !(response.headers.get("content-type") ?? "").includes("text/event-stream")) {
+        return response;
+      }
+      const reader = response.body.getReader();
+      const stream = new ReadableStream<Uint8Array>({
+        async pull(controller) {
+          try {
+            const { done, value } = await reader.read();
+            if (done) {
+              controller.close();
+              return;
+            }
+            controller.enqueue(value);
+          } catch (error) {
+            if (isDurableObjectResetError(error)) {
+              console.log("Durable Object reset because its code was updated");
+              await reader.cancel().catch(() => undefined);
+              controller.close();
+              return;
+            }
+            controller.error(error);
+          }
+        },
+        cancel(reason) {
+          return reader.cancel(reason).catch(() => undefined);
+        },
+      });
+      return new Response(stream, {
+        status: response.status,
+        statusText: response.statusText,
+        headers: response.headers,
+      });
     } catch (error) {
+      if (isDurableObjectResetError(error)) {
+        console.log("Durable Object reset because its code was updated");
+        return new Response("realm temporarily unavailable", { status: 503 });
+      }
       console.error("worker fetch failed error=%s", error instanceof Error ? error.stack ?? error.message : String(error));
       return errorResponse(500, "internal_error", "internal server error");
     }
   },
 };
+
+function isDurableObjectResetError(error: unknown): boolean {
+  const message = error instanceof Error ? error.message : String(error);
+  return /Durable Object reset because its code was updated/i.test(message);
+}
 
 export class SingleRealm extends DurableObject<Env> {
   private session: StoredSession | null = null;
