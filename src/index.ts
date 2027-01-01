@@ -45,7 +45,10 @@ export default {
     try {
       const id = env.REALM.idFromName("single");
       const stub = env.REALM.get(id);
-      return await stub.fetch(request);
+      const response = await stub.fetch(request);
+      const pathname = new URL(request.url).pathname.replace(/^\/v1\/[^/]+/, "/v1/****");
+      console.log(`${request.method} ${pathname} ${response.status}`);
+      return response;
     } catch (error) {
       console.error("worker fetch failed error=%s", error instanceof Error ? error.stack ?? error.message : String(error));
       return errorResponse(500, "internal_error", "internal server error");
