@@ -1,5 +1,5 @@
 import { describe, expect, it, vi } from "vitest";
-import { SingleRealm, type Env } from "../src/index";
+import { SingleRealm, timingSafeEqual, type Env } from "../src/index";
 
 const REALM_ID = "example";
 const REALM_TOKEN = "realm-token";
@@ -31,13 +31,14 @@ class MemoryStorage {
   }
 }
 
-function createRealm(storage = new MemoryStorage()): SingleRealm {
+function createRealm(storage = new MemoryStorage(), envOverrides: Partial<Env> = {}): SingleRealm {
   const ctx = { storage } as unknown as DurableObjectState;
   const env = {
     REALM: {} as DurableObjectNamespace<SingleRealm>,
     REALM_ID,
     REALM_TOKEN,
     DEBUG: "false",
+    ...envOverrides,
   } satisfies Env;
   return new SingleRealm(ctx, env);
 }
@@ -352,5 +353,168 @@ describe("SingleRealm protocol", () => {
     } finally {
       vi.useRealTimers();
     }
+  });
+
+  it("returns 500 internal_error when required configuration is empty", async () => {
+    const noToken = createRealm(new MemoryStorage(), { REALM_TOKEN: "" });
+    const tokenResponse = await noToken.fetch(request("POST", `/v1/${REALM_ID}`, "anything", {
+      addresses: ["203.0.113.10:4433"],
+    }));
+    const tokenBody = await json<{ error: string; message: string }>(tokenResponse);
+
+    expect(tokenResponse.status).toBe(500);
+    expect(tokenBody.error).toBe("internal_error");
+    expect(tokenBody.message).toContain("REALM_TOKEN");
+
+    const noId = createRealm(new MemoryStorage(), { REALM_ID: "" });
+    const idResponse = await noId.fetch(request("POST", `/v1/${REALM_ID}`, REALM_TOKEN, {
+      addresses: ["203.0.113.10:4433"],
+    }));
+    const idBody = await json<{ error: string; message: string }>(idResponse);
+
+    expect(idResponse.status).toBe(500);
+    expect(idBody.error).toBe("internal_error");
+    expect(idBody.message).toContain("REALM_ID");
+
+    const unknownRouteResponse = await noId.fetch(request("GET", "/unknown"));
+    const unknownRouteBody = await json<{ error: string; message: string }>(unknownRouteResponse);
+    expect(unknownRouteResponse.status).toBe(500);
+    expect(unknownRouteBody.error).toBe("internal_error");
+    expect(unknownRouteBody.message).toContain("REALM_ID");
+  });
+
+  it("enforces a custom REALM_NAME_PATTERN and rejects an invalid regex", async () => {
+    const patterned = createRealm(new MemoryStorage(), { REALM_NAME_PATTERN: "^[a-z]+$" });
+
+    const rejected = await patterned.fetch(request("POST", "/v1/UPPER", REALM_TOKEN, {
+      addresses: ["203.0.113.10:4433"],
+    }));
+    expect(rejected.status).toBe(400);
+    expect((await json<{ error: string }>(rejected)).error).toBe("bad_request");
+
+    const mismatched = await patterned.fetch(request("POST", "/v1/other", REALM_TOKEN, {
+      addresses: ["203.0.113.10:4433"],
+    }));
+    expect(mismatched.status).toBe(404);
+
+    const invalid = createRealm(new MemoryStorage(), { REALM_NAME_PATTERN: "[" });
+    const invalidResponse = await invalid.fetch(request("POST", `/v1/${REALM_ID}`, REALM_TOKEN, {
+      addresses: ["203.0.113.10:4433"],
+    }));
+    const invalidBody = await json<{ error: string; message: string }>(invalidResponse);
+
+    expect(invalidResponse.status).toBe(500);
+    expect(invalidBody.error).toBe("internal_error");
+    expect(invalidBody.message).toContain("REALM_NAME_PATTERN");
+
+    const unknownRouteResponse = await invalid.fetch(request("GET", "/unknown"));
+    const unknownRouteBody = await json<{ error: string; message: string }>(unknownRouteResponse);
+    expect(unknownRouteResponse.status).toBe(500);
+    expect(unknownRouteBody.error).toBe("internal_error");
+    expect(unknownRouteBody.message).toContain("REALM_NAME_PATTERN");
+  });
+
+  it("rejects oversized bodies from Content-Length without buffering the body", async () => {
+    const realm = createRealm();
+    const oversized = new Request(`https://realm.test/v1/${REALM_ID}`, {
+      method: "POST",
+      headers: {
+        ...auth(REALM_TOKEN),
+        "Content-Type": "application/json",
+        "Content-Length": "5000",
+      },
+      body: "x".repeat(5000),
+    });
+    oversized.arrayBuffer = async () => {
+      throw new Error("arrayBuffer must not be called for a Content-Length overflow");
+    };
+
+    const response = await realm.fetch(oversized);
+    const body = await json<{ error: string; message: string }>(response);
+
+    expect(response.status).toBe(400);
+    expect(body).toEqual({ error: "bad_request", message: "request body too large" });
+  });
+
+  it("removes the pending connect attempt when the request is aborted", async () => {
+    const realm = createRealm();
+    const sessionId = await register(realm);
+    const pendingMap = (realm as unknown as { pending: Map<string, unknown> }).pending;
+
+    const abortController = new AbortController();
+    const abortedConnect = realm.fetch(new Request(`https://realm.test/v1/${REALM_ID}/connect`, {
+      method: "POST",
+      headers: { ...auth(REALM_TOKEN), "Content-Type": "application/json" },
+      body: JSON.stringify({
+        addresses: ["198.51.100.20:4433"],
+        nonce: NONCE,
+        obfs: OBFS,
+      }),
+      signal: abortController.signal,
+    }));
+
+    await vi.waitFor(() => {
+      expect(pendingMap.size).toBe(1);
+    });
+    abortController.abort();
+
+    const abortedResponse = await abortedConnect;
+    expect(abortedResponse.status).toBe(404);
+    expect(pendingMap.size).toBe(0);
+
+    const retryConnect = realm.fetch(request("POST", `/v1/${REALM_ID}/connect`, REALM_TOKEN, {
+      addresses: ["198.51.100.20:4433"],
+      nonce: NONCE,
+      obfs: OBFS,
+    }));
+
+    await vi.waitFor(async () => {
+      const response = await realm.fetch(request("POST", `/v1/${REALM_ID}/connects/${NONCE}`, sessionId, {
+        addresses: ["198.51.100.1:9999"],
+      }));
+      expect(response.status).toBe(204);
+    });
+
+    const retryResponse = await retryConnect;
+    const body = await json<{ addresses: string[] }>(retryResponse);
+
+    expect(retryResponse.status).toBe(200);
+    expect(body.addresses).toEqual(["198.51.100.1:9999"]);
+  });
+
+  it("does not queue a punch event for an already aborted connect", async () => {
+    const realm = createRealm();
+    await register(realm);
+    const eventQueue = (realm as unknown as { eventQueue: string[] }).eventQueue;
+
+    const abortController = new AbortController();
+    const abortedRequest = new Request(`https://realm.test/v1/${REALM_ID}/connect`, {
+      method: "POST",
+      headers: { ...auth(REALM_TOKEN), "Content-Type": "application/json" },
+      body: JSON.stringify({
+        addresses: ["198.51.100.20:4433"],
+        nonce: NONCE,
+        obfs: OBFS,
+      }),
+      signal: abortController.signal,
+    });
+    const bytes = await abortedRequest.arrayBuffer();
+    abortedRequest.arrayBuffer = async () => bytes;
+    abortController.abort();
+
+    const response = await realm.fetch(abortedRequest);
+
+    expect(response.status).toBe(404);
+    expect(eventQueue).toEqual([]);
+  });
+});
+
+describe("timingSafeEqual", () => {
+  it("returns true only for equal strings", () => {
+    expect(timingSafeEqual("session-token", "session-token")).toBe(true);
+    expect(timingSafeEqual("session-token", "session-tokeN")).toBe(false);
+    expect(timingSafeEqual("session-token", "session-toke")).toBe(false);
+    expect(timingSafeEqual("", "")).toBe(true);
+    expect(timingSafeEqual("", "a")).toBe(false);
   });
 });

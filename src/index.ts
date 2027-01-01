@@ -56,6 +56,13 @@ export class SingleRealm extends DurableObject<Env> {
   private pending = new Map<string, PendingAttempt>();
 
   async fetch(request: Request): Promise<Response> {
+    if (!this.env.REALM_ID) {
+      return errorResponse(500, "internal_error", "REALM_ID is not configured");
+    }
+    const namePattern = getRealmNamePattern(this.env.REALM_NAME_PATTERN || DEFAULT_REALM_NAME_PATTERN);
+    if (!namePattern) {
+      return errorResponse(500, "internal_error", "invalid REALM_NAME_PATTERN");
+    }
     const route = parseRoute(new URL(request.url).pathname, request.method);
     if (!route) {
       return errorResponse(404, "not_found", "unknown path");
@@ -64,8 +71,7 @@ export class SingleRealm extends DurableObject<Env> {
       return errorResponse(400, "bad_request", route.message);
     }
 
-    const namePattern = this.env.REALM_NAME_PATTERN || DEFAULT_REALM_NAME_PATTERN;
-    if (!new RegExp(namePattern).test(route.realmId)) {
+    if (!namePattern.test(route.realmId)) {
       return errorResponse(400, "bad_request", "invalid realm name");
     }
     if (route.realmId !== this.env.REALM_ID) {
@@ -77,7 +83,7 @@ export class SingleRealm extends DurableObject<Env> {
       return errorResponse(404, "realm_not_found", "realm not found");
     }
     if (!this.env.REALM_TOKEN) {
-      return errorResponse(500, "bad_request", "REALM_TOKEN is not configured");
+      return errorResponse(500, "internal_error", "REALM_TOKEN is not configured");
     }
     if (route.kind === "methodNotAllowed") {
       return errorResponse(405, "bad_request", "method not allowed");
@@ -278,35 +284,57 @@ export class SingleRealm extends DurableObject<Env> {
       return errorResponse(404, "realm_not_found", "realm not registered");
     }
     this.debug("connect requested realm=%s clientAddresses=%d", realmId, body.addresses.length);
-    if (this.pending.size >= MAX_PENDING_ATTEMPTS || this.pending.has(body.nonce)) {
+    const nonce = body.nonce;
+    if (this.pending.size >= MAX_PENDING_ATTEMPTS || this.pending.has(nonce)) {
       return errorResponse(503, "rate_limited", "too many in-flight connect attempts");
     }
 
     const freshAddresses = new Promise<string[] | null>((resolve) => {
       const timer = setTimeout(() => {
-        this.pending.delete(body.nonce as string);
+        this.pending.delete(nonce);
         this.debug("connect response timed out realm=%s", realmId);
         resolve([]);
       }, CONNECT_RESPONSE_TIMEOUT_MS);
-      this.pending.set(body.nonce as string, { resolve, timer });
+      this.pending.set(nonce, { resolve, timer });
     });
+
+    const onAbort = (): void => {
+      const pending = this.pending.get(nonce);
+      if (pending) {
+        clearTimeout(pending.timer);
+        this.pending.delete(nonce);
+        pending.resolve(null);
+      }
+    };
+    request.signal.addEventListener("abort", onAbort, { once: true });
+    if (request.signal.aborted) {
+      onAbort();
+      request.signal.removeEventListener("abort", onAbort);
+      return errorResponse(404, "realm_not_found", "realm not registered");
+    }
 
     const sent = this.sendEvent("punch", {
       addresses: body.addresses,
-      nonce: body.nonce,
+      nonce,
       obfs: body.obfs,
     });
     if (!sent) {
-      const pending = this.pending.get(body.nonce);
+      const pending = this.pending.get(nonce);
       if (pending) {
         clearTimeout(pending.timer);
-        this.pending.delete(body.nonce);
+        this.pending.delete(nonce);
       }
+      request.signal.removeEventListener("abort", onAbort);
       return errorResponse(503, "rate_limited", "server event buffer full");
     }
     this.debug("connect punch queued realm=%s serverAddresses=%d", realmId, session.addresses.length);
 
-    const addresses = await freshAddresses;
+    let addresses: string[] | null;
+    try {
+      addresses = await freshAddresses;
+    } finally {
+      request.signal.removeEventListener("abort", onAbort);
+    }
     if (addresses === null) {
       this.debug("connect canceled realm=%s", realmId);
       return errorResponse(404, "realm_not_found", "realm not registered");
@@ -314,7 +342,7 @@ export class SingleRealm extends DurableObject<Env> {
     this.debug("connect returning realm=%s freshAddresses=%d", realmId, addresses.length);
     return jsonResponse(200, {
       addresses: addresses.length > 0 ? addresses : session.addresses,
-      nonce: body.nonce,
+      nonce,
       obfs: body.obfs,
     });
   }
@@ -360,7 +388,7 @@ export class SingleRealm extends DurableObject<Env> {
 
   private async requireSession(request: Request, realmId: string): Promise<StoredSession | Response> {
     const session = await this.getSession();
-    if (!session || session.realmId !== realmId || bearer(request) !== session.id) {
+    if (!session || session.realmId !== realmId || !timingSafeEqual(bearer(request), session.id)) {
       return errorResponse(401, "invalid_token", "invalid session token");
     }
     return session;
@@ -449,7 +477,7 @@ export class SingleRealm extends DurableObject<Env> {
   }
 
   private checkRealmToken(request: Request): boolean {
-    return bearer(request) === this.env.REALM_TOKEN;
+    return timingSafeEqual(bearer(request), this.env.REALM_TOKEN);
   }
 
   private debug(message: string, ...args: unknown[]): void {
@@ -499,6 +527,13 @@ function parseRoute(pathname: string, method: string): RouteResult | null {
 }
 
 async function readJson<T>(request: Request, allowEmpty = false): Promise<T | Response> {
+  const contentLength = request.headers.get("content-length");
+  if (contentLength !== null) {
+    const declaredLength = Number(contentLength);
+    if (Number.isFinite(declaredLength) && declaredLength > MAX_REQUEST_BODY_BYTES) {
+      return errorResponse(400, "bad_request", "request body too large");
+    }
+  }
   const bytes = await request.arrayBuffer();
   if (bytes.byteLength > MAX_REQUEST_BODY_BYTES) {
     return errorResponse(400, "bad_request", "request body too large");
@@ -611,6 +646,32 @@ function randomHex(bytes: number): string {
   const data = new Uint8Array(bytes);
   crypto.getRandomValues(data);
   return [...data].map((byte) => byte.toString(16).padStart(2, "0")).join("");
+}
+
+let cachedNamePattern: { source: string; regex: RegExp } | null = null;
+
+function getRealmNamePattern(source: string): RegExp | null {
+  if (cachedNamePattern?.source === source) {
+    return cachedNamePattern.regex;
+  }
+  try {
+    const regex = new RegExp(source);
+    cachedNamePattern = { source, regex };
+    return regex;
+  } catch {
+    return null;
+  }
+}
+
+export function timingSafeEqual(a: string, b: string): boolean {
+  const aBytes = encode(a);
+  const bBytes = encode(b);
+  let diff = aBytes.length ^ bBytes.length;
+  const length = Math.max(aBytes.length, bBytes.length);
+  for (let i = 0; i < length; i += 1) {
+    diff |= (aBytes[i] ?? 0) ^ (bBytes[i] ?? 0);
+  }
+  return diff === 0;
 }
 
 function encode(value: string): Uint8Array {
