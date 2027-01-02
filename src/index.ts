@@ -31,6 +31,12 @@ type PendingAttempt = {
   timer: ReturnType<typeof setTimeout>;
 };
 
+type QueuedEvent = {
+  payload: string;
+  nonce?: string;
+  pendingAttempt?: PendingAttempt;
+};
+
 type Route =
   | { kind: "register" | "deregister" | "events" | "heartbeat" | "connect"; realmId: string }
   | { kind: "connectResponse"; realmId: string; nonce: string };
@@ -107,8 +113,10 @@ function isClientDisconnectError(error: unknown): boolean {
 export class SingleRealm extends DurableObject<Env> {
   private session: StoredSession | null = null;
   private eventWriter: WritableStreamDefaultWriter<Uint8Array> | null = null;
+  private pumpingWriter: WritableStreamDefaultWriter<Uint8Array> | null = null;
+  private eventRealmId = "";
   private eventKeepalive: ReturnType<typeof setInterval> | null = null;
-  private eventQueue: string[] = [];
+  private eventQueue: QueuedEvent[] = [];
   private pending = new Map<string, PendingAttempt>();
 
   async fetch(request: Request): Promise<Response> {
@@ -276,7 +284,11 @@ export class SingleRealm extends DurableObject<Env> {
     if (session instanceof Response) {
       return session;
     }
+    if (request.signal.aborted) {
+      return errorResponse(499, "client_closed_request", "client disconnected");
+    }
 
+    this.eventRealmId = realmId;
     const stream = new TransformStream<Uint8Array, Uint8Array>();
     const writer = stream.writable.getWriter();
     writer.closed.catch(() => {
@@ -306,11 +318,11 @@ export class SingleRealm extends DurableObject<Env> {
         this.eventWriter = null;
         this.clearEventKeepalive();
       }
-      writer.close().catch(() => undefined);
+      writer.abort().catch(() => undefined);
     });
 
     this.debug("events connected realm=%s", realmId);
-    this.flushEventWriter(writer, realmId);
+    this.startEventPump(writer, realmId, true);
     return new Response(stream.readable, {
       status: 200,
       headers: {
@@ -384,14 +396,18 @@ export class SingleRealm extends DurableObject<Env> {
     if (request.signal.aborted) {
       onAbort();
       request.signal.removeEventListener("abort", onAbort);
-      return errorResponse(403, "realm_not_found", "realm not registered");
+      return errorResponse(499, "client_closed_request", "client disconnected");
     }
 
-    const sent = this.sendEvent("punch", {
-      addresses: body.addresses,
+    const sent = this.sendEvent(
+      "punch",
+      {
+        addresses: body.addresses,
+        nonce,
+        obfs: body.obfs,
+      },
       nonce,
-      obfs: body.obfs,
-    });
+    );
     if (!sent) {
       const pending = this.pending.get(nonce);
       if (pending) {
@@ -411,6 +427,9 @@ export class SingleRealm extends DurableObject<Env> {
     }
     if (addresses === null) {
       this.debug("connect canceled realm=%s", realmId);
+      if (request.signal.aborted) {
+        return errorResponse(499, "client_closed_request", "client disconnected");
+      }
       return errorResponse(403, "realm_not_found", "realm not registered");
     }
     this.debug("connect returning realm=%s freshAddresses=%d", realmId, addresses.length);
@@ -497,30 +516,53 @@ export class SingleRealm extends DurableObject<Env> {
     this.clearEventKeepalive();
     const writer = this.eventWriter;
     this.eventWriter = null;
+    if (this.pumpingWriter === writer) {
+      this.pumpingWriter = null;
+    }
     if (writer) {
-      writer.close().catch(() => undefined);
+      writer.abort().catch(() => undefined);
     }
   }
 
-  private async flushEventWriter(
+  private startEventPump(
     writer: WritableStreamDefaultWriter<Uint8Array>,
     realmId: string,
-  ): Promise<void> {
-    try {
-      await writer.write(encode(": connected\n\n"));
-      while (this.eventWriter === writer && this.eventQueue.length > 0) {
-        const event = this.eventQueue.shift();
-        if (event) {
-          await writer.write(encode(event));
+    sendConnected = false,
+  ): void {
+    if (this.pumpingWriter === writer) {
+      return;
+    }
+    this.pumpingWriter = writer;
+    void (async () => {
+      try {
+        if (sendConnected) {
+          await writer.write(encode(": connected\n\n"));
+        }
+        while (this.eventWriter === writer && this.eventQueue.length > 0) {
+          const event = this.eventQueue.shift();
+          if (!event) {
+            continue;
+          }
+          if (event.nonce && (!event.pendingAttempt || this.pending.get(event.nonce) !== event.pendingAttempt)) {
+            continue;
+          }
+          await writer.write(encode(event.payload));
+        }
+      } catch (error) {
+        this.debug("events flush failed realm=%s error=%s", realmId, String(error));
+        if (this.eventWriter === writer) {
+          this.eventWriter = null;
+          this.clearEventKeepalive();
+        }
+      } finally {
+        if (this.pumpingWriter === writer) {
+          this.pumpingWriter = null;
+        }
+        if (this.eventWriter === writer && this.eventQueue.length > 0) {
+          this.startEventPump(writer, realmId);
         }
       }
-    } catch (error) {
-      this.debug("events flush failed realm=%s error=%s", realmId, String(error));
-      if (this.eventWriter === writer) {
-        this.eventWriter = null;
-        this.clearEventKeepalive();
-      }
-    }
+    })();
   }
 
   private clearEventKeepalive(): void {
@@ -530,23 +572,30 @@ export class SingleRealm extends DurableObject<Env> {
     }
   }
 
-  private sendEvent(kind: string, data: unknown): boolean {
+  private sendEvent(kind: string, data: unknown, nonce?: string): boolean {
+    for (let index = this.eventQueue.length - 1; index >= 0; index -= 1) {
+      const event = this.eventQueue[index];
+      if (event.nonce && (!event.pendingAttempt || this.pending.get(event.nonce) !== event.pendingAttempt)) {
+        this.eventQueue.splice(index, 1);
+      }
+    }
+    const pendingAttempt = nonce ? this.pending.get(nonce) : undefined;
     const payload = `event: ${kind}\ndata: ${JSON.stringify(data)}\n\n`;
-    if (this.eventWriter) {
-      const writer = this.eventWriter;
-      writer.write(encode(payload)).catch((error) => {
-        this.debug("event write failed kind=%s error=%s", kind, String(error));
-        if (this.eventWriter === writer) {
-          this.eventWriter = null;
-          this.clearEventKeepalive();
-        }
-      });
+    if (!this.eventWriter) {
+      if (kind === "heartbeat_ack") {
+        return true;
+      }
+      if (this.eventQueue.length >= EVENTS_BUFFER_SIZE) {
+        return false;
+      }
+      this.eventQueue.push({ payload, nonce, pendingAttempt });
       return true;
     }
     if (this.eventQueue.length >= EVENTS_BUFFER_SIZE) {
       return false;
     }
-    this.eventQueue.push(payload);
+    this.eventQueue.push({ payload, nonce, pendingAttempt });
+    this.startEventPump(this.eventWriter, this.eventRealmId);
     return true;
   }
 

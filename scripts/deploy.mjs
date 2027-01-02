@@ -69,14 +69,8 @@ function main() {
   const varArgs = [];
 
   for (const [name, byteLength] of generatedBindings) {
-    if (bindings[name]) {
+    if (bindings[name] || secrets.includes(name)) {
       continue;
-    }
-    if (secrets.includes(name)) {
-      throw new Error(
-        `${name} is currently configured as a Secret. Secret values cannot be read or converted automatically. ` +
-          `Delete the ${name} Secret in the Cloudflare dashboard and redeploy to store it as a plain-text variable.`,
-      );
     }
     const value = randomBytes(byteLength).toString("hex");
     generated[name] = value;

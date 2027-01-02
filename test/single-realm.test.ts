@@ -1,3 +1,4 @@
+import { readFileSync } from "node:fs";
 import { describe, expect, it, vi } from "vitest";
 import { SingleRealm, timingSafeEqual, type Env } from "../src/index";
 
@@ -355,6 +356,26 @@ describe("SingleRealm protocol", () => {
     }
   });
 
+  it("does not create an event stream for an already aborted request", async () => {
+    const realm = createRealm();
+    const sessionId = await register(realm);
+    const abortController = new AbortController();
+    const abortedRequest = new Request(`https://realm.test/v1/${REALM_ID}/events`, {
+      headers: auth(sessionId),
+      signal: abortController.signal,
+    });
+    abortController.abort();
+
+    const response = await realm.fetch(abortedRequest);
+    const body = await json<{ error: string; message: string }>(response);
+
+    expect(response.status).toBe(499);
+    expect(body).toEqual({ error: "client_closed_request", message: "client disconnected" });
+    const internals = realm as unknown as { eventWriter: unknown; eventKeepalive: unknown };
+    expect(internals.eventWriter).toBeNull();
+    expect(internals.eventKeepalive).toBeNull();
+  });
+
   it("returns 500 internal_error when required configuration is empty", async () => {
     const noToken = createRealm(new MemoryStorage(), { REALM_TOKEN: "" });
     const tokenResponse = await noToken.fetch(request("POST", `/v1/${REALM_ID}`, "anything", {
@@ -459,7 +480,9 @@ describe("SingleRealm protocol", () => {
     abortController.abort();
 
     const abortedResponse = await abortedConnect;
-    expect(abortedResponse.status).toBe(403);
+    const abortedBody = await json<{ error: string; message: string }>(abortedResponse);
+    expect(abortedResponse.status).toBe(499);
+    expect(abortedBody).toEqual({ error: "client_closed_request", message: "client disconnected" });
     expect(pendingMap.size).toBe(0);
 
     const retryConnect = realm.fetch(request("POST", `/v1/${REALM_ID}/connect`, REALM_TOKEN, {
@@ -503,9 +526,112 @@ describe("SingleRealm protocol", () => {
     abortController.abort();
 
     const response = await realm.fetch(abortedRequest);
+    const body = await json<{ error: string; message: string }>(response);
 
-    expect(response.status).toBe(403);
+    expect(response.status).toBe(499);
+    expect(body).toEqual({ error: "client_closed_request", message: "client disconnected" });
     expect(eventQueue).toEqual([]);
+  });
+
+  it("does not send a canceled punch when its nonce is reused", async () => {
+    const realm = createRealm();
+    const sessionId = await register(realm);
+    const pendingMap = (realm as unknown as { pending: Map<string, unknown> }).pending;
+    const startConnect = (address: string, signal: AbortSignal): Promise<Response> => realm.fetch(new Request(`https://realm.test/v1/${REALM_ID}/connect`, {
+      method: "POST",
+      headers: { ...auth(REALM_TOKEN), "Content-Type": "application/json" },
+      body: JSON.stringify({ addresses: [address], nonce: NONCE, obfs: OBFS }),
+      signal,
+    }));
+
+    const firstController = new AbortController();
+    const firstConnect = startConnect("198.51.100.20:4433", firstController.signal);
+    await vi.waitFor(() => {
+      expect(pendingMap.has(NONCE)).toBe(true);
+    });
+    firstController.abort();
+    expect((await firstConnect).status).toBe(499);
+
+    const retryController = new AbortController();
+    const retryConnect = startConnect("198.51.100.21:4433", retryController.signal);
+    await vi.waitFor(() => {
+      expect(pendingMap.has(NONCE)).toBe(true);
+    });
+
+    const events = await realm.fetch(request("GET", `/v1/${REALM_ID}/events`, sessionId));
+    expect(events.status).toBe(200);
+    const reader = events.body!.getReader();
+    try {
+      const decoder = new TextDecoder();
+      const connected = await reader.read();
+      expect(decoder.decode(connected.value)).toContain("connected");
+      const punch = await reader.read();
+      const payload = decoder.decode(punch.value);
+      expect(payload).toContain("event: punch");
+      expect(payload).toContain("198.51.100.21:4433");
+      expect(payload).not.toContain("198.51.100.20:4433");
+    } finally {
+      retryController.abort();
+      await retryConnect;
+      await reader.cancel();
+    }
+  });
+
+  it("does not let canceled punches consume the whole event buffer", async () => {
+    const realm = createRealm();
+    await register(realm);
+    const pendingMap = (realm as unknown as { pending: Map<string, unknown> }).pending;
+    const startConnect = (nonce: string, signal: AbortSignal): Promise<Response> => realm.fetch(new Request(`https://realm.test/v1/${REALM_ID}/connect`, {
+      method: "POST",
+      headers: { ...auth(REALM_TOKEN), "Content-Type": "application/json" },
+      body: JSON.stringify({
+        addresses: ["198.51.100.20:4433"],
+        nonce,
+        obfs: OBFS,
+      }),
+      signal,
+    }));
+
+    for (let index = 0; index < 16; index += 1) {
+      const nonce = index.toString(16).padStart(32, "0");
+      const controller = new AbortController();
+      const connect = startConnect(nonce, controller.signal);
+      await vi.waitFor(() => {
+        expect(pendingMap.has(nonce)).toBe(true);
+      });
+      controller.abort();
+      expect((await connect).status).toBe(499);
+    }
+    expect(pendingMap.size).toBe(0);
+
+    const nonce = "ff".repeat(16);
+    const controller = new AbortController();
+    let settled = false;
+    const connect = startConnect(nonce, controller.signal).then((response) => {
+      settled = true;
+      return response;
+    });
+    await vi.waitFor(() => {
+      expect(pendingMap.has(nonce) || settled).toBe(true);
+    });
+    if (pendingMap.has(nonce)) {
+      controller.abort();
+    }
+
+    const response = await connect;
+    expect(response.status).toBe(499);
+    expect(pendingMap.size).toBe(0);
+  });
+});
+
+describe("deployment configuration", () => {
+  it("does not require generated realm credentials as secrets", () => {
+    const config = JSON.parse(readFileSync(new URL("../wrangler.jsonc", import.meta.url), "utf8")) as {
+      secrets?: { required?: string[] };
+    };
+
+    expect(config.secrets?.required ?? []).not.toContain("REALM_ID");
+    expect(config.secrets?.required ?? []).not.toContain("REALM_TOKEN");
   });
 });
 

@@ -6,9 +6,6 @@
   "workers_dev": true,
   "preview_urls": true,
   "keep_vars": true,
-  "secrets": {
-    "required": ["REALM_TOKEN"]
-  },
   "durable_objects": {
     "bindings": [
       {

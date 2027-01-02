@@ -115,7 +115,7 @@ Set these values in Cloudflare Worker settings (Worker Settings → Variables an
 | `REALM_NAME_PATTERN` | No | JavaScript regular expression that the realm ID in the path must match. Defaults to `^[A-Za-z0-9][A-Za-z0-9_-]{0,63}$`. An invalid regex is a deployment error and makes requests return `500 internal_error`. |
 | `DEBUG` | No | Set to `true` for debug logs. Defaults to `false`. |
 
-If `REALM_ID` is empty, every request returns `500 internal_error`; if `REALM_TOKEN` is empty, requests targeting the configured realm return `500 internal_error`. Use `pnpm run deploy` (or `npm run deploy`) instead of bare `wrangler deploy` so the bootstrap script runs. If `REALM_TOKEN` already exists as a Secret, delete it in the dashboard and redeploy to convert it to a plain-text variable.
+If `REALM_ID` is empty, every request returns `500 internal_error`; if `REALM_TOKEN` is empty, requests targeting the configured realm return `500 internal_error`. Use `pnpm run deploy` (or `npm run deploy`) instead of bare `wrangler deploy` so the bootstrap script runs. If `REALM_TOKEN` or `REALM_ID` already exists as a Secret, the deploy script reuses it as-is and does not overwrite it; delete the Secret in the dashboard and redeploy if you want it stored as a plain-text variable. `REALM_TOKEN` is intentionally stored as a plain-text variable so it can be viewed and edited in the dashboard; it is visible to anyone with Worker read access and is printed once in the first deploy log. Rotating it only affects new register/connect requests; restart or re-register the realm server to invalidate the existing session.
 
 Address values must be IP address and port strings. IPv4 uses `host:port`; IPv6 uses `[host]:port`. Domain names are not accepted.
 
@@ -142,17 +142,7 @@ DEBUG=true
 pnpm run deploy
 ```
 
-`wrangler.jsonc` declares `REALM_TOKEN` as a required secret:
-
-```json
-{
-  "secrets": {
-    "required": ["REALM_TOKEN"]
-  }
-}
-```
-
-`pnpm run deploy` runs `scripts/deploy.mjs`, which checks the existing deployment for `REALM_ID` and `REALM_TOKEN` plain-text bindings, generates any missing values, runs `wrangler deploy` with the generated variables, and prints the generated values once. Subsequent deployments reuse existing values and keep dashboard edits. Set optional `DEBUG` in the Cloudflare dashboard (or `.dev.vars` for local development).
+`pnpm run deploy` runs `scripts/deploy.mjs`, which checks the existing deployment for `REALM_ID` and `REALM_TOKEN` plain-text bindings or Secrets, generates any missing values as plain-text variables, runs `wrangler deploy` with the generated variables, and prints the generated values once. Subsequent deployments reuse existing values and keep dashboard edits. Set optional `DEBUG` in the Cloudflare dashboard (or `.dev.vars` for local development).
 
 For an existing Cloudflare Workers Builds project, set **Settings → Build → Deploy command** once to `pnpm run deploy` (or `npm run deploy`); leave Build command blank and the root directory as `/`. Workers Builds stores this command in the project's build configuration rather than in `wrangler.jsonc` or `package.json`, so an already connected project will keep its previous `npx wrangler deploy` until you change it in the dashboard or via the Builds API. New Deploy to Cloudflare deployments pre-populate the deploy command from `package.json`'s `deploy` script.
 
@@ -171,3 +161,5 @@ pnpm run test
 - The event stream sends `punch` events and periodic keepalive comments.
 - Sessions and SSE streams are runtime state. If the Durable Object restarts, clients should register and reconnect again.
 - One deployment supports one realm. Use multiple deployments or routes for multiple realms.
+- A 24/7 `/events` SSE stream keeps the Durable Object active continuously. On the Workers Free plan this consumes roughly 10,800 of the 13,000 GB-s daily Durable Objects duration quota (about 83% per account), so avoid running other Durable Objects on the same account.
+- `REALM_TOKEN` is stored as a plain-text variable by the deploy script; anyone with Worker read access can view it, and it is printed once in the first deploy log. Rotating it requires restarting or re-registering the realm server to invalidate the old session.
